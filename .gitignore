@@ -1,0 +1,20 @@
+node_modules/
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/schemas/
+*.local
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+
+# Local agent progress and machine-specific debugging state
+.checkpoint/
+PROGRESS.md
+CHECKPOINT.md
