@@ -192,3 +192,47 @@ impl HitRegion {
             && self.height <= 650.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(id: &str, width: f64, height: f64) -> HitRegion {
+        HitRegion {
+            id: id.into(),
+            left: 0.0,
+            top: 0.0,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn accepts_known_regions_within_window() {
+        assert!(region("capsule", 320.0, 38.0).is_valid());
+        assert!(region("drawer", 460.0, 650.0).is_valid());
+    }
+
+    #[test]
+    fn rejects_unknown_ids_and_bad_sizes() {
+        assert!(!region("overlay", 10.0, 10.0).is_valid());
+        assert!(!region("capsule", 0.0, 10.0).is_valid());
+        assert!(!region("capsule", -5.0, 10.0).is_valid());
+        assert!(!region("capsule", 461.0, 10.0).is_valid());
+        assert!(!region("drawer", 100.0, 651.0).is_valid());
+        assert!(!region("capsule", f64::NAN, 10.0).is_valid());
+        let mut infinite = region("capsule", 10.0, 10.0);
+        infinite.left = f64::INFINITY;
+        assert!(!infinite.is_valid());
+    }
+
+    #[test]
+    fn enums_use_frontend_wire_names() {
+        assert_eq!(serde_json::to_string(&ProviderId::KimiCode).unwrap(), "\"kimi-code\"");
+        assert_eq!(serde_json::to_string(&AgentStatus::NeedsApproval).unwrap(), "\"needs_approval\"");
+        assert_eq!(serde_json::to_string(&DockPosition::FreeFloat).unwrap(), "\"free-float\"");
+        assert_eq!(serde_json::to_string(&FullscreenBehavior::MiniDot).unwrap(), "\"mini-dot\"");
+        assert_eq!(serde_json::to_string(&MockScenario::AntigravityLow).unwrap(), "\"antigravity-low\"");
+        assert_eq!(serde_json::to_string(&QuotaSource::MagpieLocal).unwrap(), "\"magpie_local\"");
+    }
+}

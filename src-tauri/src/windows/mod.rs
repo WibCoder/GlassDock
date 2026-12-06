@@ -1,3 +1,5 @@
+mod geometry;
+
 use std::{
     ffi::c_void,
     mem::{size_of, zeroed},
@@ -27,13 +29,11 @@ use ::windows::Win32::{
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
 
 use crate::{
-    models::{DockPosition, FullscreenBehavior},
+    models::FullscreenBehavior,
     settings::{FreePosition, PersistedSettings},
     SharedState,
 };
-
-const EDGE_MARGIN: i32 = 8;
-const SNAP_DISTANCE: f64 = 32.0;
+use geometry::Bounds;
 
 fn hwnd(window: &WebviewWindow) -> Result<HWND, String> {
     window
@@ -41,12 +41,21 @@ fn hwnd(window: &WebviewWindow) -> Result<HWND, String> {
         .map_err(|_| "Native HWND unavailable".to_owned())
 }
 
-fn window_rect(handle: HWND) -> Option<RECT> {
+fn bounds(rect: RECT) -> Bounds {
+    Bounds {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+fn window_rect(handle: HWND) -> Option<Bounds> {
     let mut rect = RECT::default();
     unsafe {
         let _ = GetWindowRect(handle, &mut rect);
     }
-    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+    (rect.right > rect.left && rect.bottom > rect.top).then(|| bounds(rect))
 }
 
 fn monitor_info(handle: HWND) -> Option<MONITORINFO> {
@@ -66,6 +75,18 @@ fn dpi(handle: HWND) -> f64 {
     } else {
         value as f64 / 96.0
     }
+}
+
+fn cursor_position() -> (i32, i32) {
+    let mut cursor = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cursor);
+    }
+    (cursor.x, cursor.y)
+}
+
+fn left_button_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
 }
 
 fn monitor_key(handle: HWND) -> Option<String> {
@@ -148,7 +169,7 @@ pub fn initialize(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-pub fn show(window: &WebviewWindow) {
+fn show(window: &WebviewWindow) {
     let app = window.app_handle().clone();
     let window = window.clone();
     let _ = app.run_on_main_thread(move || {
@@ -165,6 +186,27 @@ fn hide(window: &WebviewWindow) {
     });
 }
 
+/// Explicit user request (tray / close button) to show the dock.
+pub fn show_by_user(app: &AppHandle) {
+    app.state::<SharedState>()
+        .user_hidden
+        .store(false, Ordering::Release);
+    if let Some(window) = app.get_webview_window("main") {
+        show(&window);
+    }
+}
+
+/// Explicit user request to hide the dock. Fullscreen auto-dodge will not
+/// bring it back; only another explicit show does.
+pub fn hide_by_user(app: &AppHandle) {
+    app.state::<SharedState>()
+        .user_hidden
+        .store(true, Ordering::Release);
+    if let Some(window) = app.get_webview_window("main") {
+        hide(&window);
+    }
+}
+
 pub fn apply_dock_position(
     window: &WebviewWindow,
     settings: &PersistedSettings,
@@ -172,27 +214,17 @@ pub fn apply_dock_position(
     let handle = hwnd(window)?;
     let outer = window_rect(handle).ok_or_else(|| "Window bounds unavailable".to_owned())?;
     let info = monitor_info(handle).ok_or_else(|| "Monitor work area unavailable".to_owned())?;
-    let work = info.rcWork;
-    let width = outer.right - outer.left;
-    let height = outer.bottom - outer.top;
-    let (x, y) = match settings.window.dock_position {
-        DockPosition::TopCenter => (
-            work.left + (work.right - work.left - width) / 2,
-            work.top + 4,
-        ),
-        DockPosition::TopRight => (work.right - width - 12, work.top + 4),
-        DockPosition::BottomRight => (work.right - width - 12, work.bottom - height - 4),
-        DockPosition::FreeFloat => {
-            let saved =
-                monitor_key(handle).and_then(|key| settings.free_positions.get(&key).copied());
-            (
-                saved.map_or(outer.left, |point| point.x),
-                saved.map_or(outer.top, |point| point.y),
-            )
-        }
-    };
-    let x = x.clamp(work.left - width + 48, work.right - 48);
-    let y = y.clamp(work.top - height + 48, work.bottom - 48);
+    let saved = monitor_key(handle)
+        .and_then(|key| settings.free_positions.get(&key).copied())
+        .map(|point| (point.x, point.y));
+    let (x, y) = geometry::preset_origin(
+        settings.window.dock_position,
+        bounds(info.rcWork),
+        outer.width(),
+        outer.height(),
+        (outer.left, outer.top),
+        saved,
+    );
     move_window(window, x, y);
     Ok(())
 }
@@ -200,112 +232,61 @@ pub fn apply_dock_position(
 pub fn begin_drag(window: &WebviewWindow, state: &SharedState) -> Result<(), String> {
     let handle = hwnd(window)?;
     let outer = window_rect(handle).ok_or_else(|| "Window bounds unavailable".to_owned())?;
-    let mut cursor = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut cursor);
-    }
+    let (x, y) = cursor_position();
     *state
         .drag_offset
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = (cursor.x - outer.left, cursor.y - outer.top);
+        .unwrap_or_else(|error| error.into_inner()) = (x - outer.left, y - outer.top);
     set_click_through(window, state, false);
     state.dragging.store(true, Ordering::Release);
     Ok(())
 }
 
-fn capsule_screen_rect(handle: HWND, state: &SharedState, outer: RECT) -> Option<RECT> {
-    let regions = state
+fn screen_regions(handle: HWND, state: &SharedState, outer: Bounds) -> Vec<(String, Bounds)> {
+    let scale = dpi(handle);
+    state
         .hit_regions
         .read()
-        .unwrap_or_else(|error| error.into_inner());
-    let capsule = regions.iter().find(|region| region.id == "capsule")?;
-    let scale = dpi(handle);
-    Some(RECT {
-        left: outer.left + (capsule.left * scale).round() as i32,
-        top: outer.top + (capsule.top * scale).round() as i32,
-        right: outer.left + ((capsule.left + capsule.width) * scale).round() as i32,
-        bottom: outer.top + ((capsule.top + capsule.height) * scale).round() as i32,
-    })
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .map(|region| {
+            (
+                region.id.clone(),
+                geometry::region_to_screen(outer.left, outer.top, region, scale),
+            )
+        })
+        .collect()
 }
 
 fn finish_drag(app: &AppHandle, handle: HWND) {
     let state = app.state::<SharedState>();
-    let Some(mut outer) = window_rect(handle) else {
+    let Some(outer) = window_rect(handle) else {
         return;
     };
     let Some(info) = monitor_info(handle) else {
         return;
     };
-    let work = info.rcWork;
-    let scale = dpi(handle);
-    let Some(mut capsule) = capsule_screen_rect(handle, &state, outer) else {
+    let Some(capsule) = screen_regions(handle, &state, outer)
+        .into_iter()
+        .find_map(|(id, rect)| (id == "capsule").then_some(rect))
+    else {
         return;
     };
-
-    let capsule_width = capsule.right - capsule.left;
-    let capsule_height = capsule.bottom - capsule.top;
-    let flow_up = (capsule.top + capsule.bottom) / 2 > (work.top + work.bottom) / 2;
     let previous_flow_up = state
         .settings
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .window
         .free_flow_up;
-    if flow_up != previous_flow_up {
-        let delta = ((outer.bottom - outer.top) as f64 - capsule_height as f64 - 20.0 * scale)
-            .round() as i32;
-        outer.top += if flow_up { -delta } else { delta };
-        outer.bottom += if flow_up { -delta } else { delta };
-    }
-
-    let left_gap = capsule.left - work.left - EDGE_MARGIN;
-    let center_gap = (capsule.left + capsule.right - work.left - work.right) / 2;
-    let right_gap = work.right - capsule.right - EDGE_MARGIN;
-    let candidates = [left_gap.abs(), center_gap.abs(), right_gap.abs()];
-    let nearest = candidates
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, distance)| *distance)
-        .map(|(index, _)| index)
-        .unwrap_or(0);
-    let horizontal_gap = [left_gap, center_gap, right_gap][nearest];
-    if horizontal_gap.abs() as f64 <= SNAP_DISTANCE * scale {
-        let adjustment = match nearest {
-            0 => -left_gap,
-            1 => -center_gap,
-            _ => right_gap,
-        };
-        outer.left += adjustment;
-        outer.right += adjustment;
-        capsule.left += adjustment;
-        capsule.right += adjustment;
-    }
-
-    let vertical_gap = if flow_up {
-        work.bottom - capsule.bottom - EDGE_MARGIN
-    } else {
-        capsule.top - work.top - EDGE_MARGIN
-    };
-    if vertical_gap.abs() as f64 <= SNAP_DISTANCE * scale {
-        let adjustment = if flow_up { vertical_gap } else { -vertical_gap };
-        outer.top += adjustment;
-        outer.bottom += adjustment;
-        capsule.top += adjustment;
-        capsule.bottom += adjustment;
-    }
-
-    let clamped_left = capsule.left.clamp(
-        work.left + 4,
-        (work.right - capsule_width - 4).max(work.left + 4),
+    let snap = geometry::compute_snap(
+        outer,
+        capsule,
+        bounds(info.rcWork),
+        dpi(handle),
+        previous_flow_up,
     );
-    let clamped_top = capsule.top.clamp(
-        work.top + 4,
-        (work.bottom - capsule_height - 4).max(work.top + 4),
-    );
-    outer.left += clamped_left - capsule.left;
-    outer.top += clamped_top - capsule.top;
     if let Some(window) = app.get_webview_window("main") {
-        move_window(&window, outer.left, outer.top);
+        move_window(&window, snap.left, snap.top);
     }
 
     let public_settings = {
@@ -313,14 +294,14 @@ fn finish_drag(app: &AppHandle, handle: HWND) {
             .settings
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        settings.window.dock_position = DockPosition::FreeFloat;
-        settings.window.free_flow_up = flow_up;
+        settings.window.dock_position = crate::models::DockPosition::FreeFloat;
+        settings.window.free_flow_up = snap.flow_up;
         if let Some(key) = monitor_key(handle) {
             settings.free_positions.insert(
                 key,
                 FreePosition {
-                    x: outer.left,
-                    y: outer.top,
+                    x: snap.left,
+                    y: snap.top,
                 },
             );
         }
@@ -356,47 +337,31 @@ fn foreground_is_fullscreen(own: HWND) -> bool {
         let Some(info) = monitor_info(foreground) else {
             return false;
         };
-        let monitor = info.rcMonitor;
-        let covers_monitor = rect.left <= monitor.left + 1
-            && rect.top <= monitor.top + 1
-            && rect.right >= monitor.right - 1
-            && rect.bottom >= monitor.bottom - 1;
         let style = GetWindowLongPtrW(foreground, GWL_STYLE) as u32;
-        covers_monitor && (style & WS_CAPTION.0 == 0 || style & WS_POPUP.0 != 0)
+        geometry::looks_fullscreen(
+            rect,
+            bounds(info.rcMonitor),
+            style & WS_CAPTION.0 != 0,
+            style & WS_POPUP.0 != 0,
+        )
     }
 }
 
-fn update_hit_test(window: &WebviewWindow, state: &SharedState) -> Option<bool> {
-    let Ok(handle) = hwnd(window) else {
-        return None;
-    };
-    if state.dragging.load(Ordering::Acquire) {
-        set_click_through(window, state, false);
-        return Some(true);
-    }
-    let mut cursor = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut cursor);
-    }
-    let Some(outer) = window_rect(handle) else {
-        return None;
-    };
-    let scale = dpi(handle);
-    let interactive = {
-        let regions = state
-            .hit_regions
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        regions.iter().any(|region| {
-            let left = outer.left + (region.left * scale).round() as i32;
-            let top = outer.top + (region.top * scale).round() as i32;
-            let right = outer.left + ((region.left + region.width) * scale).round() as i32;
-            let bottom = outer.top + ((region.top + region.height) * scale).round() as i32;
-            cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom
-        })
-    };
+/// Updates click-through from the cursor position. Returns whether the
+/// cursor is over an interactive region and its distance to the nearest one.
+fn update_hit_test(window: &WebviewWindow, state: &SharedState) -> Option<(bool, i32)> {
+    let handle = hwnd(window).ok()?;
+    let outer = window_rect(handle)?;
+    let (x, y) = cursor_position();
+    let regions = screen_regions(handle, state, outer);
+    let interactive = regions.iter().any(|(_, rect)| rect.contains(x, y));
+    let distance = regions
+        .iter()
+        .map(|(_, rect)| rect.distance_to(x, y))
+        .min()
+        .unwrap_or_else(|| outer.distance_to(x, y));
     set_click_through(window, state, !interactive);
-    Some(interactive)
+    Some((interactive, distance))
 }
 
 pub fn spawn_native_loop(app: AppHandle) {
@@ -415,35 +380,37 @@ pub fn spawn_native_loop(app: AppHandle) {
                 break;
             }
             let state = app.state::<SharedState>();
-            let interactive = if state.dragging.load(Ordering::Acquire) {
+            let dragging = state.dragging.load(Ordering::Acquire);
+            let visible = unsafe { IsWindowVisible(handle).as_bool() };
+            let expanded = state.panel_expanded.load(Ordering::Acquire);
+            let mut cursor_distance = i32::MAX;
+
+            let interactive = if dragging {
                 outside_click_armed = true;
-                unsafe {
-                    let pressed = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
-                    if pressed {
-                        let mut cursor = POINT::default();
-                        let _ = GetCursorPos(&mut cursor);
-                        let offset = *state
-                            .drag_offset
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        move_window(&window, cursor.x - offset.0, cursor.y - offset.1);
-                    } else {
-                        state.dragging.store(false, Ordering::Release);
-                        finish_drag(&app, handle);
-                    }
+                if left_button_down() {
+                    let (x, y) = cursor_position();
+                    let offset = *state
+                        .drag_offset
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    move_window(&window, x - offset.0, y - offset.1);
+                } else {
+                    state.dragging.store(false, Ordering::Release);
+                    finish_drag(&app, handle);
                 }
                 None
+            } else if visible {
+                update_hit_test(&window, &state).map(|(interactive, distance)| {
+                    cursor_distance = distance;
+                    interactive
+                })
             } else {
-                update_hit_test(&window, &state)
+                None
             };
 
-            let pressed = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
-            if !pressed {
+            if !left_button_down() {
                 outside_click_armed = true;
-            } else if outside_click_armed
-                && state.panel_expanded.load(Ordering::Acquire)
-                && interactive == Some(false)
-            {
+            } else if outside_click_armed && expanded && interactive == Some(false) {
                 let _ = app.emit("glassdock://ui", "collapse");
                 outside_click_armed = false;
             }
@@ -461,17 +428,28 @@ pub fn spawn_native_loop(app: AppHandle) {
                     let _ = app.emit("glassdock://fullscreen", fullscreen);
                     last_fullscreen = fullscreen;
                 }
+                let user_hidden = state.user_hidden.load(Ordering::Acquire);
                 if fullscreen && behavior == FullscreenBehavior::AutoHide {
                     if !hidden_for_fullscreen {
-                        hide(&window);
                         hidden_for_fullscreen = true;
+                        if !user_hidden {
+                            hide(&window);
+                        }
                     }
                 } else if hidden_for_fullscreen {
-                    show(&window);
                     hidden_for_fullscreen = false;
+                    if !user_hidden {
+                        show(&window);
+                    }
                 }
             }
-            std::thread::sleep(Duration::from_millis(16));
+
+            std::thread::sleep(geometry::poll_interval(
+                dragging,
+                visible,
+                cursor_distance,
+                expanded,
+            ));
         }
     });
 }

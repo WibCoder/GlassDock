@@ -16,6 +16,11 @@ export function isNativeAvailable() {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/** How long to measure every frame after a layout change (covers spring animations). */
+const BURST_MS = 900;
+/** Safety net for changes that trigger no observer or animation event. */
+const FALLBACK_MS = 500;
+
 async function run(command: string, args?: Record<string, unknown>) {
   const store = useDockStore.getState();
   try {
@@ -156,16 +161,42 @@ export function useHitRegionReporter(
       void invoke("update_hit_regions", { regions }).catch(() => undefined);
     };
 
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(() => burst());
     if (capsuleRef.current) observer.observe(capsuleRef.current);
     if (drawerRef.current) observer.observe(drawerRef.current);
+
+    // Layout/spring animations move elements without resizing them, so
+    // measure every frame for a short burst after anything changes instead
+    // of polling forever. A slow fallback catches anything missed.
+    let frame = 0;
+    let burstUntil = 0;
+    const step = () => {
+      frame = 0;
+      measure();
+      if (!disposed && performance.now() < burstUntil) frame = window.requestAnimationFrame(step);
+    };
+    function burst(duration = BURST_MS) {
+      burstUntil = Math.max(burstUntil, performance.now() + duration);
+      if (!frame && !disposed) frame = window.requestAnimationFrame(step);
+    }
+    const onAnimationEvent = () => burst();
+    document.addEventListener("transitionrun", onAnimationEvent, true);
+    document.addEventListener("transitionend", onAnimationEvent, true);
+    document.addEventListener("animationstart", onAnimationEvent, true);
+    window.addEventListener("resize", onAnimationEvent);
     measure();
-    const interval = window.setInterval(measure, 32);
+    burst();
+    const fallback = window.setInterval(measure, FALLBACK_MS);
 
     return () => {
       disposed = true;
       observer.disconnect();
-      window.clearInterval(interval);
+      if (frame) window.cancelAnimationFrame(frame);
+      window.clearInterval(fallback);
+      document.removeEventListener("transitionrun", onAnimationEvent, true);
+      document.removeEventListener("transitionend", onAnimationEvent, true);
+      document.removeEventListener("animationstart", onAnimationEvent, true);
+      window.removeEventListener("resize", onAnimationEvent);
     };
   }, [capsuleRef, drawerRef, expanded, scenario, fullscreenActive, flowUp, dockPosition]);
 }

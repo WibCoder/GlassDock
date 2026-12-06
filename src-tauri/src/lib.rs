@@ -26,6 +26,9 @@ pub struct SharedState {
     pub drag_offset: Mutex<(i32, i32)>,
     pub click_through: AtomicBool,
     pub panel_expanded: AtomicBool,
+    /// Set when the user hid the dock explicitly (tray / close); fullscreen
+    /// auto-dodge must not override it.
+    pub user_hidden: AtomicBool,
 }
 
 impl SharedState {
@@ -39,6 +42,7 @@ impl SharedState {
             drag_offset: Mutex::new((0, 0)),
             click_through: AtomicBool::new(true),
             panel_expanded: AtomicBool::new(false),
+            user_hidden: AtomicBool::new(false),
         }
     }
 }
@@ -343,7 +347,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                windows::hide_by_user(window.app_handle());
             }
         })
         .run(tauri::generate_context!())

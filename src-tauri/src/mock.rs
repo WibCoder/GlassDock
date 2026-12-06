@@ -257,3 +257,107 @@ pub fn tick(snapshot: &mut DockSnapshot) -> bool {
     }
     changed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent<'a>(snapshot: &'a DockSnapshot, id: &str) -> &'a AgentSession {
+        snapshot.agents.iter().find(|session| session.id == id).unwrap()
+    }
+
+    #[test]
+    fn every_scenario_is_offline_and_marked_mock() {
+        for scenario in [
+            MockScenario::Live,
+            MockScenario::CodexApproval,
+            MockScenario::AntigravityLow,
+            MockScenario::MagpieFailover,
+            MockScenario::Sleep,
+        ] {
+            let snapshot = snapshot(scenario);
+            assert_eq!(snapshot.active_scenario, scenario);
+            assert!(!snapshot.outbound_enabled);
+            assert!(snapshot.network.is_empty());
+            assert_eq!(snapshot.mode, "mock");
+            for session in &snapshot.agents {
+                let step = session.current_step.as_deref().unwrap_or_default();
+                assert!(step.chars().count() <= 80, "summary too long: {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_approval_scenario_requests_inline_approval() {
+        let snapshot = snapshot(MockScenario::CodexApproval);
+        let codex = agent(&snapshot, "codex-local");
+        assert_eq!(codex.status, AgentStatus::NeedsApproval);
+        assert!(codex.pending_approval.as_ref().unwrap().can_respond_inline);
+    }
+
+    #[test]
+    fn antigravity_low_drops_below_alert_threshold() {
+        let snapshot = snapshot(MockScenario::AntigravityLow);
+        let pool = snapshot.quotas.iter().find(|q| q.id == "antigravity-5h").unwrap();
+        let remaining = (pool.limit - pool.used) / pool.limit * 100.0;
+        assert!(remaining <= 15.0);
+    }
+
+    #[test]
+    fn magpie_failover_switches_pool() {
+        let snapshot = snapshot(MockScenario::MagpieFailover);
+        assert!(snapshot.routing.failover);
+        assert_eq!(snapshot.routing.previous_pool.as_deref(), Some("Pool A · Kimi"));
+        assert_ne!(snapshot.routing.active_pool, "Pool A · Kimi");
+    }
+
+    #[test]
+    fn approving_advances_and_denying_stops() {
+        let mut approved = snapshot(MockScenario::CodexApproval);
+        assert!(respond_to_approval(&mut approved, "codex-local", true));
+        let codex = agent(&approved, "codex-local");
+        assert_eq!(codex.status, AgentStatus::RunningTool);
+        assert!(codex.pending_approval.is_none());
+        assert_eq!(codex.plan_progress.as_ref().unwrap().current, 4);
+
+        let mut denied = snapshot(MockScenario::CodexApproval);
+        assert!(respond_to_approval(&mut denied, "codex-local", false));
+        let codex = agent(&denied, "codex-local");
+        assert_eq!(codex.status, AgentStatus::Idle);
+        assert!(codex.plan_progress.is_none());
+    }
+
+    #[test]
+    fn approval_is_ignored_without_pending_request() {
+        let mut snapshot = snapshot(MockScenario::Live);
+        assert!(!respond_to_approval(&mut snapshot, "codex-local", true));
+        assert!(!respond_to_approval(&mut snapshot, "does-not-exist", true));
+        let mut once = super::snapshot(MockScenario::CodexApproval);
+        assert!(respond_to_approval(&mut once, "codex-local", true));
+        assert!(!respond_to_approval(&mut once, "codex-local", true), "second reply is a no-op");
+    }
+
+    #[test]
+    fn tick_advances_running_plans_until_completed() {
+        let mut snapshot = snapshot(MockScenario::Live);
+        let mut ticks = 0;
+        while tick(&mut snapshot) {
+            ticks += 1;
+            assert!(ticks < 20, "tick must terminate");
+        }
+        assert_eq!(ticks, 4, "Codex plan goes 3/7 → 7/7");
+        let codex = agent(&snapshot, "codex-local");
+        assert_eq!(codex.status, AgentStatus::Completed);
+        let progress = codex.plan_progress.as_ref().unwrap();
+        assert_eq!(progress.current, progress.total);
+        // Thinking agents are not advanced by the clock.
+        assert_eq!(agent(&snapshot, "antigravity-local").plan_progress.as_ref().unwrap().current, 1);
+    }
+
+    #[test]
+    fn sleep_scenario_never_ticks() {
+        let mut snapshot = snapshot(MockScenario::Sleep);
+        assert!(!tick(&mut snapshot));
+        assert!(snapshot.agents.iter().all(|session| session.status == AgentStatus::Idle));
+    }
+}

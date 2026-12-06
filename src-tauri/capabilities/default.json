@@ -1,13 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimal local-only access for the GlassDock main window",
+  "description": "Minimal local-only access for the GlassDock main window: the UI only listens to Rust events and invokes app-defined commands. Window, tray and menu control stay in Rust.",
   "windows": ["main"],
   "platforms": ["windows"],
-  "permissions": [
-    "core:default",
-    "core:event:default",
-    "core:window:default",
-    "core:tray:default"
-  ]
+  "permissions": ["core:event:default"]
 }

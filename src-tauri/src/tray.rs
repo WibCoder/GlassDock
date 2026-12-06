@@ -2,7 +2,7 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    App, AppHandle, Emitter, Manager,
+    App, Emitter,
 };
 
 use crate::windows;
@@ -13,7 +13,7 @@ fn tray_image() -> Image<'static> {
     for y in 0..SIZE {
         for x in 0..SIZE {
             let edge = x.min(y).min(SIZE - 1 - x).min(SIZE - 1 - y);
-            let rounded = (x >= 4 && x < 28 && y >= 4 && y < 28) || edge >= 4;
+            let rounded = ((4..28).contains(&x) && (4..28).contains(&y)) || edge >= 4;
             let index = (y * SIZE + x) * 4;
             if rounded {
                 let glow = ((x + y) as f32 / 62.0 * 40.0) as u8;
@@ -36,12 +36,6 @@ fn tray_image() -> Image<'static> {
         }
     }
     Image::new_owned(pixels, SIZE as u32, SIZE as u32)
-}
-
-fn show(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        windows::show(&window);
-    }
 }
 
 pub fn initialize(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
@@ -69,16 +63,12 @@ pub fn initialize(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => show(app),
+            "show" => windows::show_by_user(app),
             "expand" => {
-                show(app);
+                windows::show_by_user(app);
                 let _ = app.emit("glassdock://ui", "expand");
             }
-            "hide" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-            }
+            "hide" => windows::hide_by_user(app),
             "theme" => crate::toggle_theme(app),
             "dock" => crate::cycle_dock(app),
             "quit" => app.exit(0),
